@@ -26,19 +26,27 @@ jobs:
           grep -Fq "VITE_SUPABASE_URL: $base" deploy.yml
           key=$(awk '$1=="VITE_SUPABASE_ANON_KEY:" {print $2}' deploy.yml)
           [[ "$key" =~ ^sb_publishable_[A-Za-z0-9_-]+$ ]] || { echo "::error::Revisar la configuración pública del despliegue"; exit 1; }
-          failed=0
-          for table in groups events projects; do
-            # La clave primaria nunca es nula. HEAD tampoco devuelve cuerpo.
-            status=$(curl --silent --show-error --head --output /dev/null --write-out '%{http_code}' \
+          get_status() {
+            curl --silent --show-error --output response.json --write-out '%{http_code}' \
               --max-time 12 --retry 2 --retry-delay 3 --retry-connrefused \
-              --header "apikey: $key" "$base/rest/v1/$table?select=id&id=is.null&limit=1") || status=000
-            echo "$table HTTP $status"
-            if [[ "$status" != 200 ]]; then
-              echo "::error::Comprobar API de Supabase ($table, HTTP $status)"
-              failed=1
+              --header "apikey: $key" "$base/$1"
+          }
+          status=$(get_status 'auth/v1/settings')
+          echo "Autenticación HTTP $status"
+          [[ "$status" == 200 ]] && jq -e '(.external | type) == "object"' response.json >/dev/null || exit 1
+
+          # La función estable solo devuelve un booleano. Una sesión anónima
+          # debe carecer de permisos de edición en los tres módulos.
+          for module in events attendance projects; do
+            status=$(get_status "rest/v1/rpc/has_permission?p=$module.write")
+            echo "$module HTTP $status"
+            if [[ "$status" != 200 ]] || ! jq -e '. == false' response.json >/dev/null; then
+              code=$(jq -r 'objects | .code // empty' response.json 2>/dev/null || true)
+              [[ "$code" =~ ^[A-Z0-9]{5,12}$ ]] || code=unknown
+              echo "::error::Respuesta inesperada de Supabase ($module, HTTP $status, $code)"
+              exit 1
             fi
           done
-          exit "$failed"
       - name: Comprobar la página y el archivo principal de la aplicación
         if: always()
         shell: bash
