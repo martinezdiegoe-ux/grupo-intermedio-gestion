@@ -1,0 +1,53 @@
+name: Control diario de Grupo Intermedio
+
+on:
+  schedule:
+    - cron: '17 11 * * *' # 08:17 en Argentina
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/health-check.yml'
+
+permissions: {}
+
+jobs:
+  availability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Comprobar la base de datos sin descargar registros
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 15 --retry 2 \
+            "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/deploy-pages.yml" > deploy.yml
+          base='https://lqgyrosklhvnvwtceibp.supabase.co'
+          grep -Fq "VITE_SUPABASE_URL: $base" deploy.yml
+          key=$(awk '$1=="VITE_SUPABASE_ANON_KEY:" {print $2}' deploy.yml)
+          [[ "$key" =~ ^sb_publishable_[A-Za-z0-9_-]+$ ]] || { echo "::error::Revisar la configuración pública del despliegue"; exit 1; }
+          failed=0
+          for table in groups events projects; do
+            # La clave primaria nunca es nula. HEAD tampoco devuelve cuerpo.
+            status=$(curl --silent --show-error --head --output /dev/null --write-out '%{http_code}' \
+              --max-time 12 --retry 2 --retry-delay 3 --retry-connrefused \
+              --header "apikey: $key" "$base/rest/v1/$table?select=id&id=is.null&limit=1") || status=000
+            echo "$table HTTP $status"
+            if [[ "$status" != 200 ]]; then
+              echo "::error::Comprobar API de Supabase ($table, HTTP $status)"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Comprobar la página y el archivo principal de la aplicación
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          base='https://martinezdiegoe-ux.github.io/grupo-intermedio-gestion/'
+          curl --fail --silent --show-error --max-time 15 --retry 2 "$base" > index.html
+          grep -Fq '<title>Grupo Intermedio</title>' index.html
+          asset=$(grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' index.html | head -1)
+          curl --fail --silent --show-error --max-time 15 --retry 2 "$base$asset" > app.js
+          grep -Fq 'lqgyrosklhvnvwtceibp.supabase.co' app.js
+          echo 'Página y aplicación disponibles'
